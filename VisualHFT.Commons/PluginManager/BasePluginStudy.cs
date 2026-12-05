@@ -67,8 +67,21 @@ namespace VisualHFT.Commons.PluginManager
         /// <param name="lastItemAggregationCount">Counter indicating how many times the last item has been aggregated.</param>
         protected virtual void onDataAggregation(List<BaseStudyModel> dataCollection, BaseStudyModel newItem, int lastItemAggregationCount)
         {
-
-            OnCalculated?.Invoke(this, dataCollection.LastOrDefault());
+            var item = dataCollection.LastOrDefault();
+            if (item == null) return;
+            // Emit the value with the time it became known; the collection measures the bucket from the stored stamp.
+            var bucketStart = item.Timestamp;
+            item.Timestamp = newItem.Timestamp;
+            item.BucketStart = bucketStart;
+            try
+            {
+                OnCalculated?.Invoke(this, item);
+            }
+            finally
+            {
+                item.Timestamp = bucketStart;
+                item.BucketStart = default;
+            }
         }
         protected virtual void onDataAdded()
         {

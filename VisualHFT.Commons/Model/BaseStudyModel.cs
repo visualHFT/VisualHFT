@@ -27,6 +27,10 @@ namespace VisualHFT.Model
             set => _timestamp = value;
         }
 
+        /// <summary>The start of the aggregation bucket an update belongs to; default when the value opened its own bucket.
+        /// Charts place the value there.</summary>
+        public DateTime BucketStart { get; set; }
+
         public decimal Value
         {
             get => _value;
@@ -86,6 +90,7 @@ namespace VisualHFT.Model
         public void copyFrom(BaseStudyModel e)
         {
             _timestamp = e._timestamp;
+            BucketStart = e.BucketStart;
             _value = e._value;
             _format = e._format;
             _hasData = e._hasData;
@@ -103,6 +108,7 @@ namespace VisualHFT.Model
         public void Reset()
         {
             _timestamp = DateTime.MinValue;
+            BucketStart = default;
             _value = 0;
             _format = null;
             _hasData = false;

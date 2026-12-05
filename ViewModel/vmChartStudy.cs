@@ -139,6 +139,8 @@ namespace VisualHFT.ViewModels
 
             var newModel = new BaseStudyModel();
             newModel.copyFrom(e);
+            if (newModel.BucketStart != default)
+                newModel.Timestamp = newModel.BucketStart; // an update inside a bucket is drawn at the bucket's start
             if (string.IsNullOrEmpty(newModel.Tag))
                 newModel.Tag = ((IStudy)sender).TileTitle;
             _QUEUE.Add(newModel);
