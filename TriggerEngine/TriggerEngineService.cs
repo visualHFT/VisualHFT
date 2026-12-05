@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -167,7 +168,9 @@ namespace VisualHFT.TriggerEngine
                 if (rule != null)
                 {
                     rule.IsEnabled = false;
-
+                    // Saved as a rule save is, so a stopped rule stays stopped after a restart.
+                    string json = JsonConvert.SerializeObject(lstRule, Formatting.Indented);
+                    File.WriteAllText(TriggerEngineConfigFilePath, json);
                 }
             }
         }
@@ -179,21 +182,39 @@ namespace VisualHFT.TriggerEngine
                 if (rule != null)
                 {
                     rule.IsEnabled = true;
+                    string json = JsonConvert.SerializeObject(lstRule, Formatting.Indented);
+                    File.WriteAllText(TriggerEngineConfigFilePath, json);
                 }
             }
         }
         public static void LoadAllRules()
         {
-            lstRule.Clear();
             string directoryPath = Path.GetDirectoryName(TriggerEngineConfigFilePath);
             string filePath = Path.Combine(directoryPath, TriggerEngineConfigFileName);
-            if (!File.Exists(filePath))
-                return;
 
-            string ruleJSON = File.ReadAllText(filePath);
+            // The worker copies this list for every value it checks (GetRules). Emptying and refilling it outside the
+            // lock let that copy meet an empty slot, which ended the worker for the rest of the session.
+            lock (ruleLock)
+            {
+                List<TriggerRule>? rules = null;
+                if (File.Exists(filePath))
+                {
+                    try
+                    {
+                        rules = JsonConvert.DeserializeObject<List<TriggerRule>>(File.ReadAllText(filePath));
+                    }
+                    catch (JsonException ex)
+                    {
+                        // At start a throw here leaves the app with no worker, so no alert fires all session. A broken
+                        // file loads as no rules, as an empty one does; the next rule save writes the file whole.
+                        log.Error("The alert rules file could not be read, so no rules were loaded.", ex);
+                    }
+                }
 
-            var rules = JsonConvert.DeserializeObject<List<TriggerRule>>(ruleJSON);
-            lstRule.AddRange(rules);
+                lstRule.Clear();
+                if (rules != null)
+                    lstRule.AddRange(rules);
+            }
         }
         public static async Task StartBackgroundWorkerAsync(CancellationToken token)
         {
@@ -213,125 +234,142 @@ namespace VisualHFT.TriggerEngine
                 ? lastObservation.Value
                 : double.NaN;
             LastMetricValues[metricKey] = (e.Value, e.Timestamp);
+            // How far this value is earlier than the previous value of its series: above zero only when the series' time
+            // moved back, as when its source restarts from an earlier point. A check of the stored values after a rule save
+            // presents a stored value again and never counts.
+            TimeSpan movedBackBy = e.IsReplay ? TimeSpan.Zero : lastObservation.Timestamp - e.Timestamp;
 
             var ruleSnapshot = GetRules();
 
             foreach (var rule in ruleSnapshot)
             {
-                if (!rule.IsEnabled) continue;
-                if (rule.Condition == null || rule.Condition.Count == 0) continue;
-
-                bool tickMatchesRule = false;
-                for (int i = 0; i < rule.Condition.Count; i++)
+                // One rule that throws, such as one whose action list is missing from a hand-edited rules file, must
+                // not end the worker: every rule would then stay silent until restart. The error is logged and the
+                // next rule is checked.
+                try
                 {
-                    if (ConditionMatchesTick(rule.Condition[i], e))
+                    if (!rule.IsEnabled) continue;
+                    if (rule.Condition == null || rule.Condition.Count == 0) continue;
+
+                    bool tickMatchesRule = false;
+                    for (int i = 0; i < rule.Condition.Count; i++)
                     {
-                        tickMatchesRule = true;
-                        break;
+                        if (ConditionMatchesTick(rule.Condition[i], e))
+                        {
+                            tickMatchesRule = true;
+                            break;
+                        }
                     }
-                }
-                if (!tickMatchesRule)
-                    continue;
-
-                // Update satisfaction only for conditions that this tick belongs to.
-                // Sibling conditions keep the last result from their own series.
-                TriggerCondition? triggeringCondition = null;
-                for (int i = 0; i < rule.Condition.Count; i++)
-                {
-                    var condition = rule.Condition[i];
-                    if (!ConditionMatchesTick(condition, e))
+                    if (!tickMatchesRule)
                         continue;
 
-                    if (triggeringCondition == null)
-                        triggeringCondition = condition;
+                    if (movedBackBy > TimeSpan.Zero)
+                        ForgetFiresLeftAheadByMoveBack(rule, e.Timestamp, movedBackBy);
 
-                    // A rule with a sustained Window must only
-                    // count as met once the condition has HELD for the full window.
-                    // Previously ProcessMetric called EvaluateDirect unconditionally
-                    // and IsConditionSatisfiedWithWindow was dead code, so windowed
-                    // rules fired instantly, ignoring their window. Key the window
-                    // tracking per rule+condition+symbol so independent symbols and
-                    // rules do not share a start time.
-                    bool isConditionMet;
-                    if (condition.Window != null && condition.Window.Duration > 0)
+                    // Update satisfaction only for conditions that this tick belongs to.
+                    // Sibling conditions keep the last result from their own series.
+                    TriggerCondition? triggeringCondition = null;
+                    for (int i = 0; i < rule.Condition.Count; i++)
                     {
-                        string conditionKey = $"{rule.RuleID}|{i}|{metricKey}";
-                        isConditionMet = IsConditionSatisfiedWithWindow(
-                            condition, e.Value, previous, e.Timestamp, conditionKey);
-                    }
-                    else
-                    {
-                        isConditionMet = EvaluateDirect(condition, e.Value, previous);
-                    }
-
-                    ConditionCurrentlyMet[ConditionStateKey(rule.RuleID, i)] = isConditionMet;
-                }
-
-                // AND: every condition on the rule must currently be true.
-                // Never-seen (no last tick) is false.
-                bool allMet = true;
-                for (int i = 0; i < rule.Condition.Count; i++)
-                {
-                    if (!ConditionCurrentlyMet.TryGetValue(
-                            ConditionStateKey(rule.RuleID, i), out var met)
-                        || !met)
-                    {
-                        allMet = false;
-                        break;
-                    }
-                }
-                if (!allMet)
-                    continue;
-
-                triggeringCondition ??= rule.Condition[0];
-
-                for (int j = 0; j < rule.Actions.Count; j++)
-                {
-                    var action = rule.Actions[j];
-                    string actionKey = $"{rule.Name}|{j}";
-
-                    var cooldown = GetCooldownSpan(action.CooldownDuration, action.CooldownUnit);
-
-                    if (!ActionLastFiredTimes.TryGetValue(actionKey, out var lastFireTime))
-                    {
-                        // The FIRST qualifying fire from a clean state must
-                        // fire: the first breach is treated like any other.
-                        // Previously this branch
-                        // only recorded the timestamp (ExecuteActionAsync and the
-                        // OnTriggerFired raise were commented out), so the first
-                        // breach was silently dropped and a fire only happened on
-                        // the second qualifying tick after cooldown.
-                        ActionLastFiredTimes[actionKey] = e.Timestamp;
-                        _ = ExecuteActionAsync(rule.Name, triggeringCondition, action, e.Plugin, e.Metric, e.Exchange, e.Symbol, e.Value, e.Timestamp);
-                        RaiseOnTriggerFired(rule, triggeringCondition, e);
-                    }
-                    else
-                    {
-                        // A replay is a RE-presentation of an observation this action
-                        // already fired on — not new market data. Letting it through
-                        // means every rule-config edit re-fires every rule currently
-                        // in breach whose cooldown has elapsed, raising phantom alerts
-                        // off stale values. Replays may only fire an action that has
-                        // NEVER fired (the first-fire branch above), which is exactly
-                        // the "evaluate a newly added rule against standing state"
-                        // behaviour the replay exists for. Live ticks are unaffected.
-                        if (e.IsReplay)
+                        var condition = rule.Condition[i];
+                        if (!ConditionMatchesTick(condition, e))
                             continue;
 
-                        if ((e.Timestamp - lastFireTime) >= cooldown)
+                        if (triggeringCondition == null)
+                            triggeringCondition = condition;
+
+                        // A rule with a sustained Window must only
+                        // count as met once the condition has HELD for the full window.
+                        // Previously ProcessMetric called EvaluateDirect unconditionally
+                        // and IsConditionSatisfiedWithWindow was dead code, so windowed
+                        // rules fired instantly, ignoring their window. Key the window
+                        // tracking per rule+condition+symbol so independent symbols and
+                        // rules do not share a start time.
+                        bool isConditionMet;
+                        if (condition.Window != null && condition.Window.Duration > 0)
                         {
-                            // Cooldown passed, fire again
+                            string conditionKey = $"{rule.RuleID}|{i}|{metricKey}";
+                            isConditionMet = IsConditionSatisfiedWithWindow(
+                                condition, e.Value, previous, e.Timestamp, conditionKey);
+                        }
+                        else
+                        {
+                            isConditionMet = EvaluateDirect(condition, e.Value, previous);
+                        }
+
+                        ConditionCurrentlyMet[ConditionStateKey(rule.RuleID, i)] = isConditionMet;
+                    }
+
+                    // AND: every condition on the rule must currently be true.
+                    // Never-seen (no last tick) is false.
+                    bool allMet = true;
+                    for (int i = 0; i < rule.Condition.Count; i++)
+                    {
+                        if (!ConditionCurrentlyMet.TryGetValue(
+                                ConditionStateKey(rule.RuleID, i), out var met)
+                            || !met)
+                        {
+                            allMet = false;
+                            break;
+                        }
+                    }
+                    if (!allMet)
+                        continue;
+
+                    triggeringCondition ??= rule.Condition[0];
+
+                    for (int j = 0; j < rule.Actions.Count; j++)
+                    {
+                        var action = rule.Actions[j];
+                        string actionKey = $"{rule.Name}|{j}";
+
+                        var cooldown = GetCooldownSpan(action.CooldownDuration, action.CooldownUnit);
+
+                        if (!ActionLastFiredTimes.TryGetValue(actionKey, out var lastFireTime))
+                        {
+                            // The FIRST qualifying fire from a clean state must
+                            // fire: the first breach is treated like any other.
+                            // Previously this branch
+                            // only recorded the timestamp (ExecuteActionAsync and the
+                            // OnTriggerFired raise were commented out), so the first
+                            // breach was silently dropped and a fire only happened on
+                            // the second qualifying tick after cooldown.
                             ActionLastFiredTimes[actionKey] = e.Timestamp;
                             _ = ExecuteActionAsync(rule.Name, triggeringCondition, action, e.Plugin, e.Metric, e.Exchange, e.Symbol, e.Value, e.Timestamp);
-
-                            // Raise OnTriggerFired AFTER the cooldown passes
-                            // (matches the fire semantics of ExecuteActionAsync).
-                            // Per-handler try/catch keeps a misbehaving subscriber
-                            // from poisoning the rest of the invocation list.
                             RaiseOnTriggerFired(rule, triggeringCondition, e);
                         }
-                        // else: cooldown not passed, do nothing
+                        else
+                        {
+                            // A replay is a RE-presentation of an observation this action
+                            // already fired on — not new market data. Letting it through
+                            // means every rule-config edit re-fires every rule currently
+                            // in breach whose cooldown has elapsed, raising phantom alerts
+                            // off stale values. Replays may only fire an action that has
+                            // NEVER fired (the first-fire branch above), which is exactly
+                            // the "evaluate a newly added rule against standing state"
+                            // behaviour the replay exists for. Live ticks are unaffected.
+                            if (e.IsReplay)
+                                continue;
+
+                            if ((e.Timestamp - lastFireTime) >= cooldown)
+                            {
+                                // Cooldown passed, fire again
+                                ActionLastFiredTimes[actionKey] = e.Timestamp;
+                                _ = ExecuteActionAsync(rule.Name, triggeringCondition, action, e.Plugin, e.Metric, e.Exchange, e.Symbol, e.Value, e.Timestamp);
+
+                                // Raise OnTriggerFired AFTER the cooldown passes
+                                // (matches the fire semantics of ExecuteActionAsync).
+                                // Per-handler try/catch keeps a misbehaving subscriber
+                                // from poisoning the rest of the invocation list.
+                                RaiseOnTriggerFired(rule, triggeringCondition, e);
+                            }
+                            // else: cooldown not passed, do nothing
+                        }
                     }
+                }
+                catch (Exception ex)
+                {
+                    log.Error($"Alert rule {rule?.RuleID} failed on a value and was skipped for that value.", ex);
                 }
             }
         }
@@ -430,16 +468,42 @@ namespace VisualHFT.TriggerEngine
             };
         }
 
+        // When a series' time moves back by more than an action's cooldown, to earlier than that action's last fire by more
+        // than the cooldown, the fire lies ahead and the cooldown would hold every later value until time passed it again.
+        // The action then starts again as if it had not fired, so the next value that meets the rule fires. A smaller step
+        // back, such as a reorder within the cooldown, keeps the cooldown, also on a rule whose studies' clocks differ.
+        private static void ForgetFiresLeftAheadByMoveBack(TriggerRule rule, DateTime valueTime, TimeSpan movedBackBy)
+        {
+            if (rule.Actions == null)
+                return;
+            for (int j = 0; j < rule.Actions.Count; j++)
+            {
+                var cooldown = GetCooldownSpan(rule.Actions[j].CooldownDuration, rule.Actions[j].CooldownUnit);
+                if (movedBackBy <= cooldown)
+                    continue;
+                string actionKey = $"{rule.Name}|{j}";
+                if (ActionLastFiredTimes.TryGetValue(actionKey, out var lastFireTime) && (lastFireTime - valueTime) > cooldown)
+                    ActionLastFiredTimes.TryRemove(actionKey, out _);
+            }
+        }
+
         private static TimeSpan GetCooldownSpan(int duration, TimeWindowUnit unit)
         {
-            return unit switch
+            long ticksPerUnit = unit switch
             {
-                TimeWindowUnit.Seconds => TimeSpan.FromSeconds(duration),
-                TimeWindowUnit.Minutes => TimeSpan.FromMinutes(duration),
-                TimeWindowUnit.Hours => TimeSpan.FromHours(duration),
-                TimeWindowUnit.Days => TimeSpan.FromDays(duration),
-                _ => TimeSpan.Zero
+                TimeWindowUnit.Ticks => 1,
+                TimeWindowUnit.Milliseconds => TimeSpan.TicksPerMillisecond,
+                TimeWindowUnit.Seconds => TimeSpan.TicksPerSecond,
+                TimeWindowUnit.Minutes => TimeSpan.TicksPerMinute,
+                TimeWindowUnit.Hours => TimeSpan.TicksPerHour,
+                TimeWindowUnit.Days => TimeSpan.TicksPerDay,
+                _ => 0
             };
+            // The rule dialog accepts any whole number. A cooldown longer than TimeSpan can hold threw on every value
+            // and ended the worker; it is the longest cooldown there is.
+            if (ticksPerUnit != 0 && Math.Abs((long)duration) > TimeSpan.MaxValue.Ticks / ticksPerUnit)
+                return TimeSpan.MaxValue;
+            return TimeSpan.FromTicks(duration * ticksPerUnit);
         }
 
         private static Task ExecuteActionAsync(string ruleName, TriggerCondition condition, TriggerAction action, string plugin, string metric, string exchange, string symbol, double value, DateTime timestamp)
@@ -454,12 +518,16 @@ namespace VisualHFT.TriggerEngine
                     // placeholder for the same value.
                     .Replace("{{plugin}}", metric)
                     .Replace("{{metric}}", metric)
+                    .Replace("{{exchange}}", exchange)
+                    .Replace("{{symbol}}", symbol)
                     .Replace("{{condition}}", condition.Operator.ToString())
-                    .Replace("{{threshold}}", condition.Threshold.ToString())
-                    .Replace("{{value}}", value.ToString())
+                    // Numbers are written with a point whatever the PC's regional format: a receiver reads 0,85 as
+                    // text, or as broken JSON when the placeholder is not quoted.
+                    .Replace("{{threshold}}", condition.Threshold.ToString(CultureInfo.InvariantCulture))
+                    .Replace("{{value}}", value.ToString(CultureInfo.InvariantCulture))
                     .Replace("{{timestamp}}", timestamp.ToString("o"));
 
-                _ = action.RestApi.ExecuteAsync(body); // Fire and forget
+                _ = action.RestApi.ExecuteAsync(body, ruleName); // Fire and forget
 
             }
 
