@@ -23,7 +23,8 @@ namespace VisualHFT.TriggerEngine.ViewModel
         public BindingList<TriggerConditionViewModel> Condition { get; set; } = new BindingList<TriggerConditionViewModel>();
         public BindingList<TriggerActionViewModel> Actions { get; set; } = new BindingList<TriggerActionViewModel>();
          
-        public bool IsEnabled { get; set; }
+        // A new rule starts on, as TriggerRule does; FromViewModel saves this flag.
+        public bool IsEnabled { get; set; } = true;
 
 
         public string Name
@@ -50,6 +51,7 @@ namespace VisualHFT.TriggerEngine.ViewModel
 
             rule.RuleID = view.RuleID.Value;
             rule.Name=view.Name;
+            rule.IsEnabled = view.IsEnabled;
             foreach (var item in view.Condition)
             {
                 rule.Condition.Add(new TriggerCondition
@@ -76,7 +78,12 @@ namespace VisualHFT.TriggerEngine.ViewModel
                         Url = item.RestApi.Url,
                         Method = item.RestApi.Method,
                         BodyTemplate = item.RestApi.BodyTemplate,
-                        Headers = item.RestApi.Headers.ToDictionary(x => x.HeaderName, x => x.HeaderValue)
+                        // A header row cannot be deleted in the dialog: a row left without a name is skipped, and for a
+                        // name given twice the last value is kept, so Save never throws.
+                        Headers = item.RestApi.Headers
+                            .Where(x => !string.IsNullOrWhiteSpace(x.HeaderName))
+                            .GroupBy(x => x.HeaderName)
+                            .ToDictionary(g => g.Key, g => g.Last().HeaderValue)
                     };
                 }
                 triggerAction.CooldownDuration = item.CooldownDuration;
@@ -195,6 +202,19 @@ namespace VisualHFT.TriggerEngine.ViewModel
     }
     public class RestApiActionViewModel
     {
+        // The body a new webhook starts with in the webhook dialog (AddAPISetting). It is JSON; the numbers stay quoted, so a
+        // value such as NaN still gives JSON. The condition reads as "GreaterThan 0.5". Saved rules keep their own body.
+        public const string DefaultBodyTemplate =
+            "{\r\n" +
+            "\"rule\":\"{{rulename}}\",\r\n" +
+            "\"metric\":\"{{metric}}\",\r\n" +
+            "\"exchange\":\"{{exchange}}\",\r\n" +
+            "\"symbol\":\"{{symbol}}\",\r\n" +
+            "\"condition\":\"{{condition}} {{threshold}}\",\r\n" +
+            "\"value\":\"{{value}}\",\r\n" +
+            "\"timestamp\":\"{{timestamp}}\"\r\n" +
+            "}";
+
         public string Url { get; set; }                   // Destination API
         public string Method { get; set; } = "POST";       // POST or GET (for now)
         public string BodyTemplate { get; set; }           // JSON payload (e.g. includes {{metric}}, {{value}})

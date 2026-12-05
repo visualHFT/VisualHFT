@@ -206,7 +206,9 @@ namespace VisualHFT.DataRetriever.TestingFramework.TestCases
 
             await Task.Delay(200);
 
-            int count = HelperNotificationManager.Instance.GetAllNotifications().Where(x => x.Category == HelprNorificationManagerCategories.TRIGGER_ENGINE && x.PluginID.Equals(PluginID)).Count();
+            // Alerts only: a failed webhook in an earlier test posts a warning in this category with no plugin id,
+            // possibly after that test ended.
+            int count = HelperNotificationManager.Instance.GetAllNotifications().Where(x => x.Category == HelprNorificationManagerCategories.TRIGGER_ENGINE && x.NotificationType == HelprNorificationManagerTypes.TRIGGER_ACTION && x.PluginID.Equals(PluginID)).Count();
 
             Assert.Equal(1, count); // first breach fires; the second is suppressed by cooldown
         }
@@ -237,7 +239,9 @@ namespace VisualHFT.DataRetriever.TestingFramework.TestCases
             TriggerEngineService.RegisterMetric(PluginID, PluginName, Exchange, Symbol, 130.0, baseTime.AddSeconds(4));
             await Task.Delay(100);
 
-            int count = HelperNotificationManager.Instance.GetAllNotifications().Where(x => x.Category == HelprNorificationManagerCategories.TRIGGER_ENGINE && x.PluginID.Equals(PluginID)).Count();
+            // Alerts only: a failed webhook in an earlier test posts a warning in this category with no plugin id,
+            // possibly after that test ended.
+            int count = HelperNotificationManager.Instance.GetAllNotifications().Where(x => x.Category == HelprNorificationManagerCategories.TRIGGER_ENGINE && x.NotificationType == HelprNorificationManagerTypes.TRIGGER_ACTION && x.PluginID.Equals(PluginID)).Count();
             Assert.Equal(2, count); // first breach + one re-fire after the cooldown expires
         }
 
@@ -269,7 +273,9 @@ namespace VisualHFT.DataRetriever.TestingFramework.TestCases
 
             // Exactly one fire: the first breach. The break + return is still
             // inside the cooldown window, so it does not re-fire.
-            int count = HelperNotificationManager.Instance.GetAllNotifications().Where(x => x.Category == HelprNorificationManagerCategories.TRIGGER_ENGINE && x.PluginID.Equals(PluginID)).Count();
+            // Alerts only: a failed webhook in an earlier test posts a warning in this category with no plugin id,
+            // possibly after that test ended.
+            int count = HelperNotificationManager.Instance.GetAllNotifications().Where(x => x.Category == HelprNorificationManagerCategories.TRIGGER_ENGINE && x.NotificationType == HelprNorificationManagerTypes.TRIGGER_ACTION && x.PluginID.Equals(PluginID)).Count();
             Assert.Equal(1, count);
 
 
